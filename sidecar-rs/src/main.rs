@@ -78,7 +78,16 @@ fn default_engine_profile() -> String {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixedChoice {
+    id: String,
+    keys: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct ModelSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixed_choice: Option<FixedChoice>,
     #[serde(default = "default_readout")]
     readout: String,
     #[serde(default = "default_letters")]
@@ -124,6 +133,7 @@ struct ModelSpec {
 impl Default for ModelSpec {
     fn default() -> Self {
         ModelSpec {
+            fixed_choice: None,
             readout: default_readout(),
             letters: default_letters(),
             temperature: default_temperature(),
@@ -559,7 +569,11 @@ async fn letter_scores(
         Some(seed) => labels::permuted(option_labels, seed),
         None => option_labels,
     };
-    let body = render_lettered(state, question, keys, &option_labels);
+    let body = if ctx.spec.fixed_choice.is_some() {
+        format!("State:\n{}\n\nReply with exactly one option letter.", text(state))
+    } else {
+        render_lettered(state, question, keys, &option_labels)
+    };
     let capabilities = ctx.engine.capabilities();
     let specific = ctx.spec.specific_token_scores && capabilities.exact_ids;
 
@@ -1021,11 +1035,58 @@ fn cache_key(ctx: &Ctx, mode: Mode, state: &Value, questions: &Map<String, Value
     .unwrap_or_default()
 }
 
+// A dedicated descriptor owns the complete system prompt and ordered labels.
+// No request text becomes a system instruction or enters the answer LRU.
+async fn fixed_readout(
+    ctx: &Arc<Ctx>,
+    profile: &FixedChoice,
+    state: &Value,
+    questions: &Map<String, Value>,
+) -> Result<Value, EngineError> {
+    let invalid = || EngineError::Unsupported("invalid fixed choice profile or request".into());
+    let caps = ctx.engine.capabilities();
+    if profile.id.is_empty()
+        || ctx.label_seed.is_some()
+        || !(2..=26).contains(&profile.keys.len())
+        || profile.keys.iter().any(|key| key.trim().is_empty())
+        || profile.keys.iter().collect::<HashSet<_>>().len() != profile.keys.len()
+        || !ctx.spec.letters.starts_with(&LETTERS[..profile.keys.len()])
+        || ctx.spec.letter_system_prompt.trim().is_empty()
+        || ctx.spec.letter_system_prompt == LETTER_SYSTEM_PROMPT
+        || ctx.spec.readout != "lettered"
+        || !ctx.spec.specific_token_scores
+        || !caps.exact_ids
+        || caps.surface != engine::Surface::ChatCompletions
+        || !state.as_str().is_some_and(|s| !s.trim().is_empty())
+        || questions.len() != 1
+    {
+        return Err(invalid());
+    }
+    let (name, question) = questions.iter().next().ok_or_else(invalid)?;
+    if question != &json!({"type":"fixed_choice","profile":profile.id}) {
+        return Err(invalid());
+    }
+    let criteria: Map<String, Value> = profile.keys.iter().cloned()
+        .map(|key| (key, Value::Null)).collect();
+    let bound = json!({"type":"choice","instructions":"","criteria":criteria});
+    let (_, answer, tokens) =
+        score_question(ctx.clone(), state.clone(), name.clone(), bound.clone()).await?;
+    let response = json!({
+        "model": ctx.model, "profile": profile.id,
+        "answers": { (name): answer }, "usage": {"input_tokens":tokens}
+    });
+    validate(&Map::from_iter([(name.clone(), bound)]), &response).map_err(EngineError::Other)?;
+    Ok(response)
+}
+
 async fn readout_call(
     ctx: Arc<Ctx>,
     state: &Value,
     questions: &Map<String, Value>,
 ) -> Result<Value, EngineError> {
+    if let Some(profile) = &ctx.spec.fixed_choice {
+        return fixed_readout(&ctx, profile, state, questions).await;
+    }
     if questions.is_empty() {
         return Err(EngineError::Unsupported("questions must be non-empty".to_string()));
     }
@@ -1305,10 +1366,18 @@ fn env_first(primary: &str, legacy: &str) -> Option<String> {
 
 fn load_spec(models_dir: &str, name: &str) -> ModelSpec {
     let path = format!("{models_dir}/{name}.json");
-    match std::fs::read_to_string(&path) {
-        Ok(data) => serde_json::from_str(&data).unwrap_or_default(),
-        Err(_) => ModelSpec::default(),
+    let expected = std::env::var_os("PQNLD_DESCRIPTOR_SHA256");
+    let data = std::fs::read_to_string(&path);
+    if let Some(pin) = expected {
+        use sha2::{Digest, Sha256};
+        let data = data.expect("missing pinned descriptor");
+        let digest = format!("{:x}", Sha256::digest(data.as_bytes()));
+        assert!(pin.to_str() == Some(&digest), "descriptor checksum mismatch");
+        return serde_json::from_str(&data).unwrap_or_else(|_| panic!("invalid pinned descriptor"));
     }
+    let spec: ModelSpec = data.ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    assert!(spec.fixed_choice.is_none(), "fixed_choice requires PQNLD_DESCRIPTOR_SHA256");
+    spec
 }
 
 #[tokio::main]
