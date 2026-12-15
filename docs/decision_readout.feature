@@ -230,3 +230,15 @@ Feature: Decision readout sidecar over a served model
     When the engine tokenizes an option label into multiple tokens
     Then the readout refuses the question
     And no fabricated probability distribution is returned
+
+  # Bound to pinned_choice_binds_the_question_and_keeps_state_in_the_user_turn
+  # (sidecar-rs/src/tests_readout.rs).
+  @DR-24
+  Scenario: A pinned profile binds the choice and bypasses the answer cache
+    Given a pinned descriptor binds profile "v1" to the ordered keys "off" and "on"
+    And the exact token scores favor the second letter
+    When the caller asks one fixed_choice question for profile "v1"
+    Then the answer names profile "v1" and selects "on"
+    And the dynamic state stays in the user turn
+    And the answer cache stays empty
+    But a request naming another profile is refused before scoring
