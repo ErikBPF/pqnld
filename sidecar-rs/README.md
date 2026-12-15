@@ -81,3 +81,28 @@ adapter to enable explicit-ID scoring and an extended single-token alphabet.
 Above the tested 128-ID cap, the same prompt is split across `ceil(n/128)` requests
 and scores are merged. Without this opt-in, questions exceeding the configured
 alphabet use echo instead; tokenizer and backend capacity still apply.
+
+## Pinned choices
+
+A dedicated descriptor can bind a stable system prompt and ordered labels to a
+profile. Set `PQNLD_DESCRIPTOR_SHA256` to the trusted release digest of the
+exact JSON file. Use `--models-dir /private --descriptor router` for
+`/private/router.json`. Startup fails on missing or changed pinned files.
+Keep the digest separate from the mount. An unpinned valid fixed profile is rejected.
+
+```json
+{"readout":"lettered","letters":"ab","letter_system_prompt":"Classify the user's message. a) question b) statement","specific_token_scores":true,"enable_thinking":false,"fixed_choice":{"id":"demo-v1","keys":["question","statement"]}}
+```
+
+Use an exact token ID chat backend. Send one question to `POST /v1/decide`.
+
+```json
+{"state":"Is it raining?","questions":{"action":{"type":"fixed_choice","profile":"demo-v1"}}}
+```
+
+Keys follow letter order. Fixed profiles reject `--label-permute-seed`. The caller must check the returned top-level
+`profile` and `answers.action.choice`. Rotate the ID whenever the configuration
+changes. The dynamic state stays in the user turn and bypasses the decision
+cache. This gives no retention guarantee for proxies or the inference server.
+Ordinary descriptors keep their existing request format. Roll back by routing
+the alias back to its previous service.

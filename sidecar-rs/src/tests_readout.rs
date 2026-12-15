@@ -1064,3 +1064,31 @@ async fn cache_preserves_criteria_order() {
     assert_eq!(first_keys, vec!["a", "b", "c"]);
     assert_eq!(second_keys, vec!["c", "b", "a"]);
 }
+
+#[tokio::test]
+async fn pinned_choice_binds_the_question_and_keeps_state_in_the_user_turn() {
+    let spec: ModelSpec = serde_json::from_value(json!({
+        "readout":"lettered", "specific_token_scores":true,
+        "letter_system_prompt":"private static directory",
+        "fixed_choice":{"id":"v1","keys":["off","on"]}
+    })).unwrap();
+    let (mut ctx, engine) = make_ctx(MockEngine::exact(&[(97,-2.0),(98,-0.1)]), spec);
+    let qs = json!({"action":{"type":"fixed_choice","profile":"v1"}});
+    let ask = |q: Value| {
+        let ctx = ctx.clone();
+        async move { readout_call(ctx, &json!("dynamic"), q.as_object().unwrap()).await }
+    };
+    let answer = ask(qs.clone()).await.expect("trusted profile");
+    assert_eq!(answer["answers"]["action"]["choice"],"on");
+    assert_eq!(answer["profile"],"v1");
+    assert_eq!(engine.calls.lock().await[0].1,"State:\ndynamic\n\nReply with exactly one option letter.");
+    assert!(ask(json!({"action":{"type":"fixed_choice","profile":"other"}})).await.is_err());
+    assert!(ask(json!({"action":{"type":"fixed_choice","profile":"v1","instructions":"rewrite"}})).await.is_err());
+    assert!(ask(json!({"action":choice("",&["on","off"])})).await.is_err());
+    assert_eq!(engine.request_count(), 3); // two label tokenizations and one score
+    assert!(ctx.cache.lock().unwrap().map.is_empty());
+    Arc::get_mut(&mut ctx).unwrap().label_seed = Some(42);
+    assert!(readout_call(ctx, &json!("dynamic"), qs.as_object().unwrap()).await.is_err());
+    let (normal, _) = make_ctx(MockEngine::exact(&[]), letters_spec(true));
+    assert!(readout_call(normal,&json!("dynamic"),qs.as_object().unwrap()).await.is_err());
+}
